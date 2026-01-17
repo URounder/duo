@@ -67,24 +67,70 @@ Both agents run through CLI tools using your subscriptions:
 
 ## Installation
 
+### Prerequisites
+
+1. **Python 3.10+**
+2. **Claude Code CLI** (requires Claude Max subscription ~$100/mo)
+3. **OpenAI Codex CLI** (requires ChatGPT Pro subscription $200/mo)
+
+### Step 1: Install the CLI tools
+
 ```bash
-# Prerequisites: Node.js, Python 3.10+
-
-# 1. Install CLIs
+# Claude Code CLI
 npm install -g @anthropic-ai/claude-code
+
+# OpenAI Codex CLI
 npm install -g @openai/codex
+```
 
-# 2. Authenticate both
-claude    # Sign in with Claude account
-codex     # Sign in with ChatGPT Pro account
+### Step 2: Authenticate both CLIs
 
-# 3. Install Duo
-tar -xzf duo-agents.tar.gz
-cd duo-agents
+```bash
+claude    # Sign in with your Claude account
+codex     # Sign in with your ChatGPT Pro account
+```
+
+### Step 3: Install Duo
+
+**From GitHub:**
+```bash
+pip install git+https://github.com/URounder/duo.git
+```
+
+**From source (for development):**
+```bash
+git clone https://github.com/URounder/duo.git
+cd duo
 pip install -e .
+```
 
-# 4. Verify
+### Step 4: Verify installation
+
+```bash
+# Check Duo is installed
 duo --help
+
+# Check CLIs are authenticated
+claude --version
+codex --version
+```
+
+### Recommended: Use the safe wrapper
+
+Duo is CLI-only by design (no paid API calls). Use the safe wrapper to ensure no API keys leak:
+
+```bash
+# Add to your PATH
+export PATH="$PATH:/path/to/duo/bin"
+
+# Run with guaranteed CLI-only execution
+duo_safe start --verbose
+duo_safe add "My task"
+```
+
+Or run directly with environment protection:
+```bash
+env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY DUO_NO_API=1 duo start
 ```
 
 ## Quick Start
