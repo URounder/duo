@@ -427,7 +427,7 @@ Guidelines:
                 result = await self.sub_agents.search.search(session.workspace, pattern)
                 if result.matches:
                     search_content = "\n".join([
-                        f"{m['file']}:{m['line']}: {m['content']}"
+                        f"{m.get('file', '?')}:{m.get('line', '?')}: {m.get('content', '')}"
                         for m in result.matches[:20]  # Limit matches
                     ])
                     expanded_sections.append(ContextSection(
@@ -648,7 +648,7 @@ REASON: <why you need this>
             result = await self.sub_agents.search.search(session.workspace, search_query)
             # Convert SearchResult matches to string for summarizer
             result_text = "\n".join([
-                f"{m['file']}:{m['line']}: {m['content']}"
+                f"{m.get('file', '?')}:{m.get('line', '?')}: {m.get('content', '')}"
                 for m in result.matches
             ]) if result.matches else "No matches found"
             summary = await self.sub_agents.summarizer.summarize(result_text, max_tokens=500)
