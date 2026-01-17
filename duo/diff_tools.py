@@ -354,7 +354,7 @@ Set "approved": true only if there are no critical or warning-level findings.
 """
 
     try:
-        response = await codex.send(prompt, workspace=workspace)
+        response = await codex.send(prompt, workspace=workspace, phase="review")
         raw_response = response.content
 
         # Parse JSON from response

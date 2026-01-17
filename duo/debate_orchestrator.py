@@ -557,40 +557,67 @@ Be opinionated. Defend your choices. You know this code better than anyone.
     
     async def _debate_phase(self, session: TaskSession):
         """GPT challenges Claude's plan, Claude defends or revises"""
-        
+
         if session.debate_rounds >= session.max_debate_rounds:
             self.logger.warning(f"[{session.task.id}] Max debate rounds reached, forcing consensus")
             session.phase = Phase.CONSENSUS
             return
-        
+
         session.debate_rounds += 1
         self.logger.info(f"[{session.task.id}] Debate round {session.debate_rounds}")
-        
+
         # GPT critiques the plan
-        critique = await self._gpt_critique(session)
+        critique_response = await self._gpt_critique(session)
+
+        # Handle critique timeout - non-fatal, proceed to consensus
+        if critique_response.timed_out or critique_response.failed:
+            self.logger.warning(
+                f"[{session.task.id}] Debate critique failed/timed out in round {session.debate_rounds}, "
+                f"proceeding to consensus with current plan"
+            )
+            # Save timeout artifact
+            if session.run_dir:
+                import json
+                timeout_info = {
+                    "round": session.debate_rounds,
+                    "error_type": critique_response.raw_response.get("error_type") if critique_response.raw_response else "unknown",
+                    "elapsed_s": critique_response.raw_response.get("elapsed_s") if critique_response.raw_response else 0,
+                    "phase": "debate",
+                }
+                with open(session.run_dir / "debate_timeout.json", "w") as f:
+                    json.dump(timeout_info, f, indent=2)
+
+            session.agreed_plan = session.current_plan
+            session.phase = Phase.CONSENSUS
+            return
+
+        critique = critique_response.content
         self._log_turn(session, "gpt", "critic", critique, Phase.DEBATE)
-        
+
         # Check if GPT is satisfied
         if self._is_approved(critique):
             self.logger.info(f"[{session.task.id}] GPT approved the plan")
             session.agreed_plan = session.current_plan
             session.phase = Phase.CONSENSUS
             return
-        
+
         # Claude responds to critique
         defense = await self._claude_defend(session, critique)
         self._log_turn(session, "claude", "planner", defense, Phase.DEBATE)
-        
+
         # Update the plan if Claude revised it
         if "REVISED PLAN:" in defense:
             session.current_plan = defense.split("REVISED PLAN:")[1].strip()
     
-    async def _gpt_critique(self, session: TaskSession) -> str:
-        """GPT-5.2 Pro challenges the plan"""
-        
+    async def _gpt_critique(self, session: TaskSession) -> 'AgentResponse':
+        """GPT-5.2 Pro challenges the plan. Returns full response for timeout handling."""
+        from .agents import AgentResponse
+
         # Let GPT search the codebase for context
         search_context = await self._gpt_search_context(session)
-        
+
+        # Keep prompt lean - only plan, search context, and recent debate
+        # (NOT the full expanded_context from context expansion)
         prompt = f"""You are a senior engineer reviewing a proposed implementation plan.
 Your job is to find problems, challenge assumptions, and make this plan better.
 
@@ -617,9 +644,8 @@ Be tough but constructive. Push back on weak reasoning.
 If the plan is solid and addresses your concerns, say "APPROVED" and explain why.
 Otherwise, list your specific objections and questions.
 """
-        
-        response = await self.gpt.send(prompt, workspace=session.workspace)
-        return response.content
+
+        return await self.gpt.send(prompt, workspace=session.workspace, phase="debate")
     
     async def _gpt_search_context(self, session: TaskSession) -> str:
         """GPT requests specific codebase searches to inform its critique"""
@@ -638,8 +664,8 @@ SEARCH: <what to search for>
 REASON: <why you need this>
 """
         
-        response = await self.gpt.send(prompt)
-        
+        response = await self.gpt.send(prompt, phase="debate")
+
         # Parse searches and execute them
         searches = self._parse_searches(response.content)
         results = []
@@ -678,8 +704,8 @@ If you're revising the plan, end with:
 REVISED PLAN:
 <your updated plan>
 """
-        
-        response = await self.claude.send(prompt, workspace=session.workspace)
+
+        response = await self.claude.send(prompt, workspace=session.workspace, phase="debate")
         return response.content
     
     async def _consensus_phase(self, session: TaskSession):
@@ -698,9 +724,9 @@ KEY POINTS FROM DEBATE:
 Create a clean, actionable implementation checklist.
 Number each step. Be specific about file paths and changes.
 """
-        
-        response = await self.claude.send(prompt, workspace=session.workspace)
-        
+
+        response = await self.claude.send(prompt, workspace=session.workspace, phase="consensus")
+
         session.agreed_plan = response.content
         self._log_turn(session, "claude", "planner", response.content, Phase.CONSENSUS)
         
@@ -724,11 +750,12 @@ End with: IMPLEMENTATION_COMPLETE
 """
         
         response = await self.claude.send(
-            prompt, 
+            prompt,
             workspace=session.workspace,
-            allow_edits=True
+            allow_edits=True,
+            phase="implementation",
         )
-        
+
         self._log_turn(session, "claude", "implementer", response.content, Phase.IMPLEMENTING)
         
         if "IMPLEMENTATION_COMPLETE" in response.content:
@@ -808,9 +835,18 @@ End with: IMPLEMENTATION_COMPLETE
     async def _revision_phase(self, session: TaskSession):
         """Claude fixes issues found in code review"""
         self.logger.info(f"[{session.task.id}] Claude revising...")
-        
+
         last_review = self._get_last_message(session, "gpt", Phase.CODE_REVIEW)
-        
+
+        # If review timed out or is empty, skip revision and proceed to testing
+        if not last_review or "timed out" in last_review.lower() or "timeout" in last_review.lower():
+            self.logger.warning(
+                f"[{session.task.id}] No actionable review feedback (review may have timed out), "
+                f"skipping revision and proceeding to testing"
+            )
+            session.phase = Phase.TESTING
+            return
+
         prompt = f"""The code review found issues. Fix them.
 
 REVIEW FEEDBACK:
@@ -819,15 +855,17 @@ REVIEW FEEDBACK:
 Address each issue specifically.
 When done, say: REVISION_COMPLETE
 """
-        
-        response = await self.claude.send(
+
+        claude = self._get_claude_for_phase(Phase.REVISION)
+        response = await claude.send(
             prompt,
             workspace=session.workspace,
-            allow_edits=True
+            allow_edits=True,
+            phase="revision",
         )
-        
+
         self._log_turn(session, "claude", "implementer", response.content, Phase.REVISION)
-        
+
         if "REVISION_COMPLETE" in response.content:
             session.phase = Phase.CODE_REVIEW
     
@@ -849,7 +887,8 @@ Say TESTS_FIXED when done.
                 response = await self.claude.send(
                     prompt,
                     workspace=session.workspace,
-                    allow_edits=True
+                    allow_edits=True,
+                    phase="testing",
                 )
                 self._log_turn(session, "claude", "implementer", response.content, Phase.TESTING)
                 

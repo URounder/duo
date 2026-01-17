@@ -49,10 +49,11 @@ class TimeoutConfig:
     """Per-phase timeout configuration (seconds)."""
     context_expansion: int = 60   # Fast - just file requests
     planning: int = 180           # 3 min
-    debate: int = 120             # 2 min per round
+    debate: int = 240             # 4 min per round (critique can be slow)
     consensus: int = 120          # 2 min
     implementation: int = 300     # 5 min
-    review: int = 120             # 2 min
+    review: int = 180             # 3 min (diff review needs time)
+    revision: int = 300           # 5 min (fixing issues can take time)
     testing: int = 300            # 5 min (test runs can be slow)
     default: int = 120            # Fallback
 
