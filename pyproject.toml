@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "duo-agents"
-version = "0.2.0"
+version = "1.0.1"
 description = "Debate-driven multi-agent development with Claude + GPT-5.2 Pro"
 readme = "README.md"
 license = {text = "MIT"}
