@@ -1,0 +1,387 @@
+Metadata-Version: 2.4
+Name: duo-agents
+Version: 0.2.0
+Summary: Debate-driven multi-agent development with Claude + GPT-5.2 Pro
+Author-email: Eric <eric@example.com>
+License: MIT
+Project-URL: Homepage, https://github.com/yourusername/duo-agents
+Project-URL: Documentation, https://github.com/yourusername/duo-agents#readme
+Project-URL: Repository, https://github.com/yourusername/duo-agents
+Keywords: ai,agents,claude,gpt,development,orchestrator
+Classifier: Development Status :: 3 - Alpha
+Classifier: Environment :: Console
+Classifier: Intended Audience :: Developers
+Classifier: License :: OSI Approved :: MIT License
+Classifier: Programming Language :: Python :: 3
+Classifier: Programming Language :: Python :: 3.10
+Classifier: Programming Language :: Python :: 3.11
+Classifier: Programming Language :: Python :: 3.12
+Classifier: Topic :: Software Development
+Classifier: Topic :: Software Development :: Code Generators
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Provides-Extra: dev
+Requires-Dist: pytest>=7.0; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.21; extra == "dev"
+Requires-Dist: black>=23.0; extra == "dev"
+Requires-Dist: ruff>=0.1.0; extra == "dev"
+
+# Duo v2 - Debate-Driven Multi-Agent Development
+
+**Claude + GPT-5.2 Pro working together through structured debate.**
+
+```
+    ____              
+   / __ \__  ______  
+  / / / / / / / __ \ 
+ / /_/ / /_/ / /_/ / 
+/_____/\__,_/\____/  
+
+Debate-Driven Development
+```
+
+## How It Works
+
+Unlike simple "agent does task, other reviews" workflows, Duo uses **adversarial collaboration**:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                      THE DEBATE WORKFLOW                        │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│   CLAUDE (Lead Dev)              GPT-5.2 PRO (Tech Lead)        │
+│   ├─ Knows codebase              ├─ Fresh perspective           │
+│   ├─ Writes plans                ├─ Asks hard questions         │
+│   ├─ Implements code             ├─ Finds edge cases            │
+│   └─ Defends decisions           └─ Challenges assumptions      │
+│                                                                 │
+│              DEBATE ROUNDS (3-5x)                               │
+│   ┌────────────────────────────────────────────┐               │
+│   │ Claude: "Here's my plan..."                │               │
+│   │ GPT: "What about X? How does this fit Y?"  │               │
+│   │ Claude: "Good point, updating..." or       │               │
+│   │         "Actually, here's why..."          │               │
+│   │ GPT: "APPROVED" or more challenges         │               │
+│   └────────────────────────────────────────────┘               │
+│                                                                 │
+│              SUB-AGENTS (context fetchers)                      │
+│   ┌────────────────────────────────────────────┐               │
+│   │ - search_files: Find relevant code         │               │
+│   │ - summarize: Condense files for context    │               │
+│   │ - find_patterns: "How do we do X?"         │               │
+│   │ - check_deps: What imports what?           │               │
+│   └────────────────────────────────────────────┘               │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+## Why Debate Works
+
+1. **Claude's strength**: Deep codebase knowledge from Claude Code CLI
+2. **GPT's strength**: Fresh eyes, catches assumptions, asks "why not X?"
+3. **Debate forces justification**: Weak plans get caught before implementation
+4. **Sub-agents prevent context bloat**: Main agents stay focused on high-level thinking
+
+## Cost Model
+
+Both agents run through CLI tools using your subscriptions:
+
+| Tool | Subscription | Monthly Cost | Usage |
+|------|--------------|--------------|-------|
+| Claude Code CLI | Claude Max | ~$100/mo | Unlimited |
+| Codex CLI | ChatGPT Pro | $200/mo | Unlimited GPT-5.2 Pro |
+
+**Total: ~$300/mo fixed cost. No API charges. Run unlimited tasks.**
+
+## Installation
+
+```bash
+# Prerequisites: Node.js, Python 3.10+
+
+# 1. Install CLIs
+npm install -g @anthropic-ai/claude-code
+npm install -g @openai/codex
+
+# 2. Authenticate both
+claude    # Sign in with Claude account
+codex     # Sign in with ChatGPT Pro account
+
+# 3. Install Duo
+tar -xzf duo-agents.tar.gz
+cd duo-agents
+pip install -e .
+
+# 4. Verify
+duo --help
+```
+
+## Quick Start
+
+```bash
+# Add a task
+cd ~/projects/my-api
+duo add "Add rate limiting to API endpoints" \
+    -d "Implement rate limiting with Redis. 100 req/min for auth, 1000 for general."
+
+# Start the orchestrator
+duo start
+
+# Watch the debate unfold in your terminal
+# Respond to escalations when needed
+duo respond <id> -m "Yes, use the existing Redis connection"
+```
+
+## The Debate Flow
+
+### Phase 1: Context Gathering
+Sub-agents scan the codebase, summarize relevant files, and prepare context for both main agents.
+
+### Phase 2: Claude Drafts Plan
+Claude proposes architecture, files to change, and approach. Draws on deep codebase knowledge.
+
+### Phase 3: GPT Challenges
+GPT asks hard questions:
+- "What about edge case X?"
+- "I looked at `bot/services/brm.py` - shouldn't this follow that pattern?"
+- "How does this interact with the existing auth system?"
+
+GPT can also ask sub-agents to fetch specific code to answer its own questions.
+
+### Phase 4: Claude Defends or Revises
+Claude either:
+- Explains reasoning with evidence from codebase
+- Acknowledges good points and updates the plan
+
+### Phase 5: Repeat Until Consensus
+3-5 rounds of back-and-forth. Both agents must explicitly agree before implementation.
+
+### Phase 6: Implementation + Review
+Claude implements, GPT reviews the actual diff. Same challenge/defend dynamic continues.
+
+## Example Debate
+
+```
+[CLAUDE - PLANNER]
+I'll implement rate limiting using our existing Redis connection.
+Files to modify:
+- api/middleware/rate_limit.py (new)
+- api/routes/auth.py (add decorator)
+- api/routes/general.py (add decorator)
+
+Approach: Token bucket algorithm, 100/min for auth, 1000/min for general.
+
+[GPT - CRITIC]
+Before I approve:
+1. How do you handle distributed rate limiting across multiple API instances?
+2. What happens when Redis is down? Fail open or closed?
+
+[SUB-AGENT searching: "redis connection" "rate limit"]
+Found: api/utils/redis.py has connection pooling, no existing rate limiting.
+Found: config/settings.py has REDIS_URL and REDIS_TIMEOUT.
+
+[GPT - CRITIC]
+I see we have Redis connection pooling. Your plan doesn't mention:
+- Using the existing connection pool
+- Graceful degradation
+What's your approach?
+
+[CLAUDE - PLANNER]
+Good catches. Updating plan:
+- Will use existing pool from api/utils/redis.py
+- Fail OPEN if Redis unavailable (log warning, allow request)
+- Add circuit breaker pattern for Redis failures
+
+REVISED PLAN:
+...
+
+[GPT - CRITIC]
+APPROVED. The fail-open approach makes sense for rate limiting.
+Proceed with implementation.
+```
+
+## Configuration
+
+Config file: `~/.duo/config.json`
+
+```json
+{
+    "max_debate_rounds": 5,
+    "max_impl_iterations": 5,
+    "debate_style": "adversarial",
+    "require_tests": true,
+    "auto_commit": true,
+    "escalation_triggers": [
+        "security",
+        "breaking_change", 
+        "architecture_decision",
+        "unclear_requirements"
+    ]
+}
+```
+
+## Commands
+
+### `duo start`
+Start the debate orchestrator.
+
+```bash
+duo start                    # Default settings
+duo start --concurrent 2     # Run 2 tasks in parallel
+duo start --debate-rounds 7  # More debate rounds
+```
+
+### `duo add`
+Add a task to the queue.
+
+```bash
+duo add "Task title" -d "Description"
+duo add "Task" --project /path/to/project
+duo add "Task" --priority urgent
+```
+
+### `duo list`
+List all tasks.
+
+```bash
+duo list                     # All tasks
+duo list --status pending    # Only pending
+```
+
+### `duo status`
+Show current status and active debates.
+
+### `duo respond`
+Respond to an escalation.
+
+```bash
+duo respond <id> -m "Use JWT for the new auth endpoint"
+duo respond <id> --action abort  # Cancel task
+```
+
+### `duo logs`
+View recent activity and debates.
+
+```bash
+duo logs              # Last 50 lines
+duo logs -n 200       # Last 200 lines
+```
+
+## Project Setup for Best Results
+
+### Add a `CLAUDE.md` file
+
+```markdown
+# Project Context
+
+## Architecture
+- FastAPI backend with PostgreSQL
+- React frontend
+- Redis for caching and rate limiting
+
+## Code Patterns
+- Use dependency injection for services
+- All database operations go through repositories
+- Follow existing patterns in bot/services/
+
+## Testing
+- pytest for backend
+- All new code needs tests
+- Run with: pytest -v
+
+## Important Files
+- bot/services/brm.py - Example of a well-structured service
+- api/utils/redis.py - Redis connection management
+```
+
+### Use descriptive task descriptions
+
+Bad: "Add auth"
+
+Good: "Add JWT authentication to the API. Should support refresh tokens, integrate with existing user model in models/user.py, and follow the patterns in api/auth/ for other auth methods."
+
+## Session Logs
+
+Each task generates a detailed debate log at `.duo/sessions/<task-id>.json`:
+
+```json
+{
+    "task": {"id": "abc123", "title": "Add rate limiting"},
+    "debate_rounds": 3,
+    "implementation_iterations": 1,
+    "agreed_plan": "...",
+    "debate_log": [
+        {
+            "speaker": "claude",
+            "role": "planner", 
+            "message": "Here's my implementation plan...",
+            "phase": "planning"
+        },
+        {
+            "speaker": "gpt",
+            "role": "critic",
+            "message": "What about distributed rate limiting?",
+            "phase": "debate"
+        }
+    ]
+}
+```
+
+## Self-Improvement
+
+Duo is designed to improve itself. Point it at its own codebase:
+
+```bash
+cd duo-agents
+duo add "Improve the debate prompts to generate more specific challenges" \
+    -d "The GPT critic should ask more targeted questions based on codebase patterns"
+duo start
+```
+
+Let it run overnight. Review the changes in the morning.
+
+## Troubleshooting
+
+### "Claude CLI not found"
+```bash
+npm install -g @anthropic-ai/claude-code
+claude  # Sign in
+```
+
+### "Codex CLI not found"
+```bash
+npm install -g @openai/codex
+codex  # Sign in with ChatGPT Pro account
+```
+
+### "Debate going in circles"
+The agents might disagree fundamentally. Check logs and break the tie:
+```bash
+duo logs -n 100
+duo respond <id> -m "Go with Claude's approach, the edge case is acceptable"
+```
+
+### "Sub-agents not finding relevant code"
+Improve your `CLAUDE.md` with more context about important files and patterns.
+
+## Architecture
+
+```
+duo-agents/
+├── duo/
+│   ├── __init__.py              # Package exports
+│   ├── debate_orchestrator.py   # Main debate workflow
+│   ├── agents.py                # Claude + Codex CLI wrappers
+│   ├── sub_agents.py            # Context gatherers
+│   ├── task_queue.py            # Priority queue
+│   ├── workspace.py             # Git/test/file operations
+│   ├── human_input.py           # Escalation handling
+│   ├── logger.py                # Colored output
+│   └── cli.py                   # Command interface
+├── pyproject.toml
+├── install.sh
+└── README.md
+```
+
+## License
+
+MIT
