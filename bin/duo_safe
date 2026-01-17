@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+#
+# duo_safe - Run Duo CLI with API keys stripped
+#
+# Duo is CLI-only by design. This wrapper ensures no paid API calls
+# can accidentally occur by:
+#   1. Unsetting OPENAI_API_KEY and ANTHROPIC_API_KEY
+#   2. Setting DUO_NO_API=1 (triggers fail-fast if keys somehow leak in)
+#
+# Usage:
+#   duo_safe start --verbose
+#   duo_safe add "Implement feature X"
+#   duo_safe list
+#
+set -euo pipefail
+
+exec env \
+    -u OPENAI_API_KEY \
+    -u ANTHROPIC_API_KEY \
+    DUO_NO_API=1 \
+    duo "$@"

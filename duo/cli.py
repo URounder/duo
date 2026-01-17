@@ -25,6 +25,30 @@ from .human_input import HumanInputHandler
 from .logger import DuoLogger, Colors
 
 
+def _check_no_api_keys():
+    """
+    Fail-fast guardrail: if DUO_NO_API=1 is set, ensure no API keys are present.
+
+    Duo is CLI-only by design. If API keys are in the environment, it's a
+    configuration error that could lead to accidental paid API calls.
+    """
+    if os.environ.get("DUO_NO_API") != "1":
+        return  # Safety check not enabled
+
+    forbidden_keys = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+    found = [k for k in forbidden_keys if os.environ.get(k)]
+
+    if found:
+        print(f"\n{Colors.RED}{Colors.BOLD}ERROR: API keys detected with DUO_NO_API=1{Colors.RESET}")
+        print(f"{Colors.RED}Found: {', '.join(found)}{Colors.RESET}")
+        print(f"\nDuo is CLI-only and must not use paid API calls.")
+        print(f"Either:")
+        print(f"  1. Unset the API keys: unset {' '.join(found)}")
+        print(f"  2. Use bin/duo_safe which clears keys automatically")
+        print(f"  3. Unset DUO_NO_API if you really want API access (not recommended)\n")
+        sys.exit(1)
+
+
 def cmd_start(args):
     """Start the debate orchestrator"""
     config_path = Path(args.config) if args.config else None
@@ -336,11 +360,14 @@ def cmd_clear(args):
 
 
 def main():
+    # Fail-fast if API keys are present with DUO_NO_API=1
+    _check_no_api_keys()
+
     parser = argparse.ArgumentParser(
         description="Duo - Claude + GPT-5.2 Pro Agent Team",
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    
+
     subparsers = parser.add_subparsers(dest="command", help="Commands")
     
     # start command

@@ -93,6 +93,37 @@ class ReviewFinding:
 
 
 @dataclass
+class RejectedFile:
+    """A file that was requested but rejected."""
+    file: str
+    reason: str  # "not_in_omitted" | "invalid_path" | "not_string"
+
+    def to_dict(self) -> dict:
+        return {"file": self.file, "reason": self.reason}
+
+
+@dataclass
+class FollowupInfo:
+    """Information about a follow-up review pass."""
+    attempted: bool = False
+    provided_files: List[str] = field(default_factory=list)
+    missing_files: List[str] = field(default_factory=list)
+    rejected_files: List[RejectedFile] = field(default_factory=list)
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        result = {
+            "attempted": self.attempted,
+            "provided_files": self.provided_files,
+            "missing_files": self.missing_files,
+            "reason": self.reason,
+        }
+        if self.rejected_files:
+            result["rejected_files"] = [rf.to_dict() for rf in self.rejected_files]
+        return result
+
+
+@dataclass
 class ReviewResult:
     """Structured result from Codex diff review."""
     approved: bool
@@ -103,9 +134,15 @@ class ReviewResult:
     raw_response: str = ""
     reviewed_at: datetime = field(default_factory=datetime.now)
     error: Optional[str] = None
+    # Optional: files Codex requested to see (for follow-up review)
+    requested_files: List[str] = field(default_factory=list)
+    # Internal: files rejected during parsing (transferred to FollowupInfo by orchestrator)
+    _rejected_requests: List[RejectedFile] = field(default_factory=list)
+    # Follow-up tracking
+    followup: Optional[FollowupInfo] = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "approved": self.approved,
             "summary": self.summary,
             "findings": [f.to_dict() for f in self.findings],
@@ -114,6 +151,11 @@ class ReviewResult:
             "reviewed_at": self.reviewed_at.isoformat(),
             "error": self.error,
         }
+        if self.requested_files:
+            result["requested_files"] = self.requested_files
+        if self.followup:
+            result["followup"] = self.followup.to_dict()
+        return result
 
     @property
     def critical_count(self) -> int:
@@ -345,6 +387,135 @@ def get_diff(
         )
 
 
+def get_file_diffs(
+    workspace: 'Workspace',
+    base: str,
+    files: List[str],
+    context_lines: int = 3,
+    max_chars_total: int = 8000,
+    max_file_chars: int = 4000,
+) -> DiffResult:
+    """
+    Get diffs for specific files only (for follow-up review).
+
+    Uses the same per-file packing logic as get_diff() but only for
+    the explicitly requested files. Intended for fetching omitted files
+    that Codex requested to see.
+
+    Args:
+        workspace: Workspace instance with repo path
+        base: Base reference for diff (e.g., merge-base commit)
+        files: List of specific file paths to include
+        context_lines: Lines of context around changes
+        max_chars_total: Maximum total diff size for all files
+        max_file_chars: Max chars for a single file diff
+
+    Returns:
+        DiffResult with complete per-file diffs for requested files
+    """
+    repo_path = workspace.path
+
+    if not files:
+        return DiffResult(
+            diff_text="",
+            files_changed=[],
+            insertions=0,
+            deletions=0,
+            base_ref=base,
+            scope="requested",
+        )
+
+    try:
+        included_files = []
+        omitted_files = []
+        oversize_files = []
+        diff_parts = []
+        remaining_budget = max_chars_total
+        total_insertions = 0
+        total_deletions = 0
+
+        for filename in files:
+            # Get this file's complete diff
+            file_diff_cmd = [
+                "git", "diff", f"-U{context_lines}", base, "--", filename
+            ]
+            file_result = subprocess.run(
+                file_diff_cmd,
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            if file_result.returncode != 0:
+                omitted_files.append(filename)
+                continue
+
+            file_diff = file_result.stdout
+
+            if not file_diff.strip():
+                # No diff for this file (maybe already committed or no changes)
+                omitted_files.append(filename)
+                continue
+
+            # Parse insertions/deletions from the diff
+            add_count = file_diff.count('\n+') - file_diff.count('\n+++')
+            del_count = file_diff.count('\n-') - file_diff.count('\n---')
+
+            # Check if this single file is oversize
+            if len(file_diff) > max_file_chars:
+                oversize_files.append(filename)
+                continue
+
+            # Check if it fits in remaining budget
+            if len(file_diff) <= remaining_budget:
+                diff_parts.append(file_diff)
+                included_files.append(filename)
+                remaining_budget -= len(file_diff)
+                total_insertions += max(0, add_count)
+                total_deletions += max(0, del_count)
+            else:
+                omitted_files.append(filename)
+
+        # Combine diffs
+        diff_text = "".join(diff_parts)
+        truncated = bool(omitted_files or oversize_files)
+
+        return DiffResult(
+            diff_text=diff_text,
+            files_changed=files,
+            insertions=total_insertions,
+            deletions=total_deletions,
+            truncated=truncated,
+            base_ref=base,
+            scope="requested",
+            included_files=included_files,
+            omitted_files=omitted_files,
+            oversize_files=oversize_files,
+        )
+
+    except subprocess.TimeoutExpired:
+        return DiffResult(
+            diff_text="",
+            files_changed=files,
+            insertions=0,
+            deletions=0,
+            base_ref=base,
+            scope="requested",
+            error="git diff timed out",
+        )
+    except Exception as e:
+        return DiffResult(
+            diff_text="",
+            files_changed=files,
+            insertions=0,
+            deletions=0,
+            base_ref=base,
+            scope="requested",
+            error=str(e),
+        )
+
+
 async def codex_review_diff(
     codex: 'CodexAgent',
     diff: DiffResult,
@@ -382,15 +553,20 @@ async def codex_review_diff(
 
     # Build coverage note for truncated diffs
     coverage_note = ""
+    requested_files_schema = ""
     if diff.truncated:
         coverage_note = f"""
 ## IMPORTANT: Partial Diff Coverage
 {diff.coverage_info}
 
-Note: Your review only covers the files shown above. The omitted files may contain
-additional issues. If you need to see specific omitted files, mention them in your
-review and the orchestrator may request them separately.
+Note: Your review only covers the files shown above. If you need to see specific
+omitted files to complete your review, you may request them (max 3 files).
 """
+        # Only allow requesting from omitted_files (not oversize) for v1.0.1
+        if diff.omitted_files:
+            omitted_list = ", ".join(f'"{f}"' for f in diff.omitted_files[:10])
+            requested_files_schema = f""",
+  "requested_files": ["file1.py", "file2.py"]  // Optional: up to 3 files from [{omitted_list}]"""
 
     # Build review prompt with structured output request
     prompt = f"""Review this code implementation against the agreed plan.
@@ -427,7 +603,7 @@ Respond with a JSON object (and ONLY the JSON, no other text):
       "message": "Description of the issue",
       "suggestion": "How to fix it"
     }}
-  ]
+  ]{requested_files_schema}
 }}
 ```
 
@@ -459,6 +635,26 @@ Set "approved": true only if there are no critical or warning-level findings.
                         suggestion=f.get("suggestion"),
                     ))
 
+                # Parse and validate requested_files (v1.0.1: only from omitted_files)
+                requested_files = []
+                rejected_requests = []
+                raw_requested = data.get("requested_files", [])
+                if isinstance(raw_requested, list):
+                    allowed_set = set(diff.omitted_files) if diff.omitted_files else set()
+                    for rf in raw_requested[:3]:  # Max 3 files
+                        if not isinstance(rf, str):
+                            rejected_requests.append(RejectedFile(
+                                file=str(rf)[:100],
+                                reason="not_string"
+                            ))
+                        elif rf not in allowed_set:
+                            rejected_requests.append(RejectedFile(
+                                file=rf,
+                                reason="not_in_omitted"
+                            ))
+                        else:
+                            requested_files.append(rf)
+
                 return ReviewResult(
                     approved=data.get("approved", False),
                     summary=data.get("summary", "Review completed"),
@@ -466,6 +662,8 @@ Set "approved": true only if there are no critical or warning-level findings.
                     plan_match=data.get("plan_match", True),
                     plan_deviations=data.get("plan_deviations", []),
                     raw_response=raw_response,
+                    requested_files=requested_files,
+                    _rejected_requests=rejected_requests,
                 )
 
             except json.JSONDecodeError:

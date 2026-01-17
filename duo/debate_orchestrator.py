@@ -36,7 +36,10 @@ from .context import (
     ContextCache, ContextAssembler, ContextSection, ContextPriority,
     ContextBudget, ContextBreakdown, RepoIndex, build_minimal_context,
 )
-from .diff_tools import get_diff, codex_review_diff, save_review_artifact, DiffResult, ReviewResult
+from .diff_tools import (
+    get_diff, get_file_diffs, codex_review_diff, save_review_artifact,
+    DiffResult, ReviewResult, FollowupInfo, RejectedFile
+)
 
 
 class Phase(Enum):
@@ -910,6 +913,63 @@ End with: IMPLEMENTATION_COMPLETE
             workspace=session.workspace,
         )
 
+        self._log_turn(session, "gpt", "reviewer", review.raw_response or review.summary, Phase.CODE_REVIEW)
+
+        # Follow-up review pass if Codex requested omitted files (v1.0.1)
+        if review.requested_files and not review.error:
+            self.logger.info(
+                f"[{session.task.id}] Codex requested {len(review.requested_files)} additional files: "
+                f"{', '.join(review.requested_files)}"
+            )
+
+            # Fetch the requested files
+            followup_diff = get_file_diffs(
+                session.workspace,
+                base=diff.base_ref,
+                files=review.requested_files,
+                max_chars_total=8000,
+                max_file_chars=4000,
+            )
+
+            followup_info = FollowupInfo(
+                attempted=True,
+                provided_files=followup_diff.included_files,
+                missing_files=followup_diff.omitted_files + followup_diff.oversize_files,
+                rejected_files=review._rejected_requests,  # Files rejected during parsing
+                reason="codex_request",
+            )
+
+            if followup_diff.diff_text.strip():
+                self.logger.info(
+                    f"[{session.task.id}] Running follow-up review with "
+                    f"{len(followup_diff.included_files)} additional files"
+                )
+
+                # Run follow-up review with just the additional files
+                followup_review = await codex_review_diff(
+                    codex,
+                    followup_diff,
+                    task_summary=f"{session.task.title} (follow-up review of additional files)",
+                    agreed_plan=session.agreed_plan or "",
+                    rubric="bugs, security, patterns, tests, plan-match",
+                    workspace=session.workspace,
+                )
+
+                self._log_turn(
+                    session, "gpt", "reviewer",
+                    followup_review.raw_response or followup_review.summary,
+                    Phase.CODE_REVIEW
+                )
+
+                # Merge findings from both reviews
+                review = self._merge_reviews(review, followup_review, followup_info)
+            else:
+                self.logger.warning(
+                    f"[{session.task.id}] No diff content for requested files"
+                )
+                followup_info.reason = "no_diff_content"
+                review.followup = followup_info
+
         # Save review artifact
         if session.run_dir:
             save_review_artifact(review, session.run_dir, diff)
@@ -917,8 +977,6 @@ End with: IMPLEMENTATION_COMPLETE
             if self.verbose:
                 with open(session.run_dir / "codex_review_prompt.txt", "w") as f:
                     f.write(f"Task: {session.task.title}\n\nDiff:\n{diff.diff_text[:5000]}")
-
-        self._log_turn(session, "gpt", "reviewer", review.raw_response or review.summary, Phase.CODE_REVIEW)
 
         # Store review for revision phase
         session.last_review = review
@@ -942,7 +1000,60 @@ End with: IMPLEMENTATION_COMPLETE
             session.phase = Phase.REVISION
         else:
             session.phase = Phase.TESTING
-    
+
+    def _merge_reviews(
+        self,
+        initial: ReviewResult,
+        followup: ReviewResult,
+        followup_info: FollowupInfo,
+    ) -> ReviewResult:
+        """
+        Merge findings from initial and follow-up reviews.
+
+        Deduplication key: (severity, category, file, line, message)
+        Approval: conservative (both must approve)
+        Plan match: conservative (both must match)
+        """
+        # Deduplicate findings by (severity, category, file, line, message)
+        # Including severity/category prevents losing signal if follow-up upgrades severity
+        seen = set()
+        merged_findings = []
+
+        for finding in initial.findings + followup.findings:
+            key = (finding.severity, finding.category, finding.file, finding.line, finding.message)
+            if key not in seen:
+                seen.add(key)
+                merged_findings.append(finding)
+
+        # Merge plan deviations
+        merged_deviations = list(initial.plan_deviations)
+        for dev in followup.plan_deviations:
+            if dev not in merged_deviations:
+                merged_deviations.append(dev)
+
+        # Conservative approval: both must approve
+        merged_approved = initial.approved and followup.approved
+        merged_plan_match = initial.plan_match and followup.plan_match
+
+        # Build summary
+        if followup.findings:
+            summary = f"{initial.summary} + {len(followup.findings)} findings from follow-up"
+        else:
+            summary = initial.summary
+
+        return ReviewResult(
+            approved=merged_approved,
+            summary=summary,
+            findings=merged_findings,
+            plan_match=merged_plan_match,
+            plan_deviations=merged_deviations,
+            raw_response=initial.raw_response,  # Keep initial for reference
+            reviewed_at=initial.reviewed_at,
+            error=initial.error or followup.error,
+            requested_files=[],  # Clear since follow-up was done
+            followup=followup_info,
+        )
+
     async def _revision_phase(self, session: TaskSession):
         """Claude fixes issues found in code review"""
         self.logger.info(f"[{session.task.id}] Claude revising...")
