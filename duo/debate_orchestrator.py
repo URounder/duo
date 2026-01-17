@@ -36,7 +36,7 @@ from .context import (
     ContextCache, ContextAssembler, ContextSection, ContextPriority,
     ContextBudget, ContextBreakdown, RepoIndex, build_minimal_context,
 )
-from .diff_tools import get_diff, codex_review_diff, save_review_artifact, DiffResult
+from .diff_tools import get_diff, codex_review_diff, save_review_artifact, DiffResult, ReviewResult
 
 
 class Phase(Enum):
@@ -84,6 +84,8 @@ class TaskSession:
     requested_searches: List[str] = field(default_factory=list)
     # Run artifacts directory
     run_dir: Optional[Path] = None
+    # Last code review result (for revision phase)
+    last_review: Optional['ReviewResult'] = None
 
     def duration_minutes(self) -> float:
         end = self.completed_at or datetime.now()
@@ -379,8 +381,49 @@ Guidelines:
             session.phase = Phase.PLANNING
             return
 
-        # Step 3: Parse JSON response
-        requested = self._parse_context_requests(response.content)
+        # Step 3: Parse and validate JSON response
+        requested, parse_error = self._parse_context_requests(response.content, session.run_dir)
+
+        # If parsing failed, save raw response and try once more with strict prompt
+        if parse_error:
+            self.logger.warning(f"[{session.task.id}] Context request parse error: {parse_error}")
+
+            # Save raw response for debugging
+            if session.run_dir:
+                with open(session.run_dir / "context_expansion_raw.txt", "w") as f:
+                    f.write(f"# Parse Error: {parse_error}\n\n")
+                    f.write(f"# Raw Response:\n{response.content}")
+
+            # Re-prompt once with stricter instructions
+            retry_prompt = """Your previous response could not be parsed. Respond with ONLY a JSON object, no other text.
+
+Example of valid response:
+```json
+{
+  "files": [],
+  "searches": [],
+  "questions": []
+}
+```
+
+Do not include any explanation, markdown, or prose. Just the JSON object inside a ```json code fence.
+"""
+            retry_response = await claude.send(
+                retry_prompt,
+                workspace=session.workspace,
+                phase="context_expansion",
+            )
+
+            if not retry_response.timed_out and not retry_response.failed:
+                requested, retry_error = self._parse_context_requests(retry_response.content, session.run_dir)
+                if retry_error:
+                    self.logger.warning(f"[{session.task.id}] Retry also failed: {retry_error}, proceeding with empty requests")
+                    # Append retry to raw artifact
+                    if session.run_dir:
+                        with open(session.run_dir / "context_expansion_raw.txt", "a") as f:
+                            f.write(f"\n\n# Retry Parse Error: {retry_error}\n\n")
+                            f.write(f"# Retry Response:\n{retry_response.content}")
+
         session.requested_files = requested.get("files", [])
         session.requested_searches = requested.get("searches", [])
 
@@ -452,27 +495,84 @@ Guidelines:
         self._log_turn(session, "claude", "context_gatherer", response.content, Phase.CONTEXT_EXPANSION)
         session.phase = Phase.PLANNING
 
-    def _parse_context_requests(self, response: str) -> Dict[str, List[str]]:
-        """Parse JSON context requests from Claude's response."""
+    def _parse_context_requests(
+        self,
+        response: str,
+        run_dir: Optional[Path] = None,
+    ) -> tuple[Dict[str, List[str]], Optional[str]]:
+        """
+        Parse and validate JSON context requests from Claude's response.
+
+        Returns:
+            Tuple of (parsed_result, error_message or None)
+            - parsed_result always has "files", "searches", "questions" keys
+            - error_message is set if parsing/validation failed
+        """
         result = {"files": [], "searches": [], "questions": []}
+
+        # Limits
+        MAX_FILES = 10
+        MAX_SEARCHES = 10
+        MAX_QUESTIONS = 5
+        MAX_STRING_LEN = 300
 
         # Try to extract JSON
         json_match = re.search(r'```json\s*(\{[\s\S]*?\})\s*```', response)
         if not json_match:
-            # Try raw JSON
-            json_match = re.search(r'\{[\s\S]*"files"[\s\S]*\}', response)
+            # Try raw JSON (without fences)
+            json_match = re.search(r'\{\s*"(?:files|searches|questions)"[\s\S]*?\}', response)
 
-        if json_match:
-            try:
-                json_str = json_match.group(1) if '```' in response else json_match.group(0)
-                data = json.loads(json_str)
-                result["files"] = data.get("files", [])
-                result["searches"] = data.get("searches", [])
-                result["questions"] = data.get("questions", [])
-            except json.JSONDecodeError:
-                pass
+        if not json_match:
+            return result, "No JSON object found in response"
 
-        return result
+        try:
+            json_str = json_match.group(1) if '```json' in response else json_match.group(0)
+            data = json.loads(json_str)
+        except json.JSONDecodeError as e:
+            return result, f"JSON parse error: {e}"
+
+        # Validate and sanitize each field
+        validation_errors = []
+
+        for key, max_items in [("files", MAX_FILES), ("searches", MAX_SEARCHES), ("questions", MAX_QUESTIONS)]:
+            raw_value = data.get(key, [])
+
+            # Must be a list
+            if not isinstance(raw_value, list):
+                validation_errors.append(f"{key} must be a list, got {type(raw_value).__name__}")
+                continue
+
+            # Filter and validate items
+            valid_items = []
+            for i, item in enumerate(raw_value[:max_items]):
+                # Must be string
+                if not isinstance(item, str):
+                    continue
+
+                # Enforce max length
+                if len(item) > MAX_STRING_LEN:
+                    item = item[:MAX_STRING_LEN]
+
+                # Path safety for files
+                if key == "files":
+                    # Must be relative (no leading /)
+                    if item.startswith("/"):
+                        continue
+                    # Must not contain ..
+                    if ".." in item:
+                        continue
+                    # Must not contain newlines
+                    if "\n" in item:
+                        continue
+
+                valid_items.append(item.strip())
+
+            result[key] = valid_items
+
+        if validation_errors:
+            return result, "; ".join(validation_errors)
+
+        return result, None
 
     def _display_dry_run(
         self,
@@ -820,6 +920,9 @@ End with: IMPLEMENTATION_COMPLETE
 
         self._log_turn(session, "gpt", "reviewer", review.raw_response or review.summary, Phase.CODE_REVIEW)
 
+        # Store review for revision phase
+        session.last_review = review
+
         # Log findings summary
         if review.findings:
             self.logger.info(
@@ -827,30 +930,56 @@ End with: IMPLEMENTATION_COMPLETE
                 f"{review.critical_count} critical, {review.warning_count} warnings"
             )
 
-        if review.approved:
-            session.phase = Phase.TESTING
-        else:
+        # Gating: approved=false OR plan_match=false → REVISION
+        # This ensures "warning-only but failed objective" doesn't get silently ignored
+        needs_revision = not review.approved or not review.plan_match
+
+        if needs_revision:
+            self.logger.info(
+                f"[{session.task.id}] Review result: approved={review.approved}, "
+                f"plan_match={review.plan_match} → entering revision"
+            )
             session.phase = Phase.REVISION
+        else:
+            session.phase = Phase.TESTING
     
     async def _revision_phase(self, session: TaskSession):
         """Claude fixes issues found in code review"""
         self.logger.info(f"[{session.task.id}] Claude revising...")
 
-        last_review = self._get_last_message(session, "gpt", Phase.CODE_REVIEW)
+        review = session.last_review
 
-        # If review timed out or is empty, skip revision and proceed to testing
-        if not last_review or "timed out" in last_review.lower() or "timeout" in last_review.lower():
+        # If no review stored or review had an error, skip revision
+        if not review or review.error:
             self.logger.warning(
-                f"[{session.task.id}] No actionable review feedback (review may have timed out), "
-                f"skipping revision and proceeding to testing"
+                f"[{session.task.id}] No valid review available, skipping revision"
             )
             session.phase = Phase.TESTING
             return
 
+        # Build revision prompt with structured feedback
+        feedback_lines = [f"Summary: {review.summary}"]
+
+        if not review.plan_match:
+            feedback_lines.append(f"\nPlan Deviations:")
+            for dev in review.plan_deviations:
+                feedback_lines.append(f"  - {dev}")
+
+        if review.findings:
+            feedback_lines.append(f"\nFindings ({len(review.findings)} issues):")
+            for f in review.findings:
+                severity = f.severity.upper()
+                location = f"{f.file}:{f.line}" if f.file and f.line else (f.file or "general")
+                feedback_lines.append(f"  [{severity}] {location}: {f.message}")
+                if f.suggestion:
+                    feedback_lines.append(f"      Suggestion: {f.suggestion}")
+
+        review_feedback = "\n".join(feedback_lines)
+
         prompt = f"""The code review found issues. Fix them.
 
 REVIEW FEEDBACK:
-{last_review}
+{review_feedback}
 
 Address each issue specifically.
 When done, say: REVISION_COMPLETE

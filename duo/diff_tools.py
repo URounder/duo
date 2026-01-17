@@ -33,6 +33,10 @@ class DiffResult:
     base_ref: str = ""
     scope: str = ""
     error: Optional[str] = None
+    # Per-file tracking for honest review coverage
+    included_files: List[str] = field(default_factory=list)
+    omitted_files: List[str] = field(default_factory=list)
+    oversize_files: List[str] = field(default_factory=list)
 
     @property
     def is_empty(self) -> bool:
@@ -44,8 +48,27 @@ class DiffResult:
             return f"Error: {self.error}"
         if self.is_empty:
             return "No changes"
-        trunc = " (truncated)" if self.truncated else ""
-        return f"{len(self.files_changed)} files, +{self.insertions}/-{self.deletions}{trunc}"
+        parts = [f"{len(self.files_changed)} files", f"+{self.insertions}/-{self.deletions}"]
+        if self.truncated:
+            included = len(self.included_files)
+            omitted = len(self.omitted_files) + len(self.oversize_files)
+            parts.append(f"(showing {included}/{included + omitted})")
+        return ", ".join(parts)
+
+    @property
+    def coverage_info(self) -> str:
+        """Human-readable coverage summary for prompts."""
+        if not self.truncated:
+            return f"Full diff of {len(self.files_changed)} files included."
+
+        lines = [f"Partial diff: {len(self.included_files)} of {len(self.files_changed)} files included."]
+        if self.omitted_files:
+            lines.append(f"Omitted (budget): {', '.join(self.omitted_files[:5])}")
+            if len(self.omitted_files) > 5:
+                lines.append(f"  ... and {len(self.omitted_files) - 5} more")
+        if self.oversize_files:
+            lines.append(f"Omitted (oversize): {', '.join(self.oversize_files[:3])}")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -134,27 +157,25 @@ def get_diff(
     context_lines: int = 3,
     max_chars: int = 16000,       # Hard cap
     base_branch: str = "origin/main",  # For merge-base calculation
+    max_file_chars: int = 8000,   # Max chars per single file diff
 ) -> DiffResult:
     """
-    Get git diff with configurable base and scope.
+    Get git diff with per-file truncation (no partial file diffs).
+
+    Strategy: Build diff as a pack of complete per-file diffs ordered by churn,
+    until budget is reached. Never include partial file diffs.
 
     Args:
         workspace: Workspace instance with repo path
-        base: Base reference for diff:
-            - "auto": Use merge-base(origin/main, HEAD) for feature branches
-            - "HEAD": Diff staged changes only
-            - "HEAD~1": Diff against previous commit
-            - Any commit SHA or ref
-        scope: What to include:
-            - "staged": Only staged changes
-            - "unstaged": Only unstaged changes
-            - "all": Both staged and unstaged (default)
+        base: Base reference for diff
+        scope: What to include ("staged" | "unstaged" | "all")
         context_lines: Lines of context around changes
-        max_chars: Maximum diff size (truncates if exceeded)
+        max_chars: Maximum total diff size
         base_branch: Base branch for merge-base calculation
+        max_file_chars: Max chars for a single file diff (larger = oversize)
 
     Returns:
-        DiffResult with diff text, file list, and stats
+        DiffResult with complete per-file diffs and coverage tracking
     """
     repo_path = workspace.path
 
@@ -163,34 +184,32 @@ def get_diff(
         merge_base = get_merge_base(repo_path, base_branch)
         base = merge_base or "HEAD~1"
 
-    # Build diff command
-    cmd = ["git", "diff", f"-U{context_lines}", "--stat-width=80"]
-
+    # Build base diff command args
+    diff_args = [f"-U{context_lines}"]
     if scope == "staged":
-        cmd.extend(["--cached"])
+        diff_args.append("--cached")
         if base != "HEAD":
-            cmd.append(base)
+            diff_args.append(base)
     elif scope == "unstaged":
-        # Unstaged changes (working tree vs index)
         pass  # No base needed
     else:  # "all"
         if base == "HEAD":
-            # Show staged + unstaged vs HEAD
-            cmd.append("HEAD")
+            diff_args.append("HEAD")
         else:
-            cmd.append(base)
+            diff_args.append(base)
 
     try:
-        # Get diff with stats
-        result = subprocess.run(
-            cmd,
+        # Step 1: Get numstat to know all files and their churn
+        numstat_cmd = ["git", "diff", "--numstat"] + diff_args
+        numstat_result = subprocess.run(
+            numstat_cmd,
             cwd=repo_path,
             capture_output=True,
             text=True,
             timeout=30,
         )
 
-        if result.returncode != 0:
+        if numstat_result.returncode != 0:
             return DiffResult(
                 diff_text="",
                 files_changed=[],
@@ -198,60 +217,110 @@ def get_diff(
                 deletions=0,
                 base_ref=base,
                 scope=scope,
-                error=f"git diff failed: {result.stderr}",
+                error=f"git diff failed: {numstat_result.stderr}",
             )
 
-        diff_text = result.stdout
+        # Parse numstat: additions \t deletions \t filename
+        file_stats = []  # [(filename, insertions, deletions, churn)]
+        total_insertions = 0
+        total_deletions = 0
 
-        # Parse stats
-        files_changed = []
-        insertions = 0
-        deletions = 0
+        for line in numstat_result.stdout.strip().split('\n'):
+            if not line:
+                continue
+            parts = line.split('\t')
+            if len(parts) >= 3:
+                add_str, del_str, filename = parts[0], parts[1], parts[2]
+                try:
+                    add = int(add_str) if add_str != '-' else 0
+                    delete = int(del_str) if del_str != '-' else 0
+                    total_insertions += add
+                    total_deletions += delete
+                    file_stats.append((filename, add, delete, add + delete))
+                except ValueError:
+                    # Binary file
+                    file_stats.append((filename, 0, 0, 0))
 
-        # Get numstat for accurate counts
-        stat_cmd = cmd.copy()
-        stat_cmd.append("--numstat")
-        stat_result = subprocess.run(
-            stat_cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        files_changed = [f[0] for f in file_stats]
 
-        if stat_result.returncode == 0:
-            for line in stat_result.stdout.strip().split('\n'):
-                if not line:
-                    continue
-                parts = line.split('\t')
-                if len(parts) >= 3:
-                    add, remove, filename = parts[0], parts[1], parts[2]
-                    files_changed.append(filename)
-                    try:
-                        insertions += int(add) if add != '-' else 0
-                        deletions += int(remove) if remove != '-' else 0
-                    except ValueError:
-                        pass
+        if not files_changed:
+            return DiffResult(
+                diff_text="",
+                files_changed=[],
+                insertions=0,
+                deletions=0,
+                base_ref=base,
+                scope=scope,
+            )
 
-        # Truncate if needed
-        truncated = False
-        if len(diff_text) > max_chars:
-            diff_text = diff_text[:max_chars]
-            # Try to break at a file boundary
-            last_file = diff_text.rfind('\ndiff --git')
-            if last_file > max_chars * 0.7:
-                diff_text = diff_text[:last_file]
-            diff_text += "\n\n... [diff truncated, see full diff with: git diff " + base + "]"
-            truncated = True
+        # Step 2: Sort by churn (descending) - most changed files first
+        file_stats.sort(key=lambda x: x[3], reverse=True)
+
+        # Step 3: Build diff per-file until budget is reached
+        included_files = []
+        omitted_files = []
+        oversize_files = []
+        diff_parts = []
+        remaining_budget = max_chars
+
+        for filename, _, _, churn in file_stats:
+            # Get this file's complete diff
+            file_diff_cmd = ["git", "diff"] + diff_args + ["--", filename]
+            file_result = subprocess.run(
+                file_diff_cmd,
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            if file_result.returncode != 0:
+                omitted_files.append(filename)
+                continue
+
+            file_diff = file_result.stdout
+
+            # Check if this single file is oversize
+            if len(file_diff) > max_file_chars:
+                oversize_files.append(filename)
+                continue
+
+            # Check if it fits in remaining budget
+            if len(file_diff) <= remaining_budget:
+                diff_parts.append(file_diff)
+                included_files.append(filename)
+                remaining_budget -= len(file_diff)
+            else:
+                omitted_files.append(filename)
+
+        # Combine diffs
+        diff_text = "".join(diff_parts)
+        truncated = bool(omitted_files or oversize_files)
+
+        # Add coverage note if truncated
+        if truncated:
+            note_lines = ["\n\n# Diff Coverage Note"]
+            note_lines.append(f"# Included: {len(included_files)} files")
+            if omitted_files:
+                note_lines.append(f"# Omitted (budget): {', '.join(omitted_files[:10])}")
+                if len(omitted_files) > 10:
+                    note_lines.append(f"#   ... and {len(omitted_files) - 10} more")
+            if oversize_files:
+                note_lines.append(f"# Omitted (oversize): {', '.join(oversize_files)}")
+            note_lines.append(f"# To see full diff: git diff {base}")
+            diff_text += "\n".join(note_lines)
 
         return DiffResult(
             diff_text=diff_text,
             files_changed=files_changed,
-            insertions=insertions,
-            deletions=deletions,
+            insertions=total_insertions,
+            deletions=total_deletions,
             truncated=truncated,
             base_ref=base,
             scope=scope,
+            included_files=included_files,
+            omitted_files=omitted_files,
+            oversize_files=oversize_files,
         )
 
     except subprocess.TimeoutExpired:
@@ -311,6 +380,18 @@ async def codex_review_diff(
             summary="No changes to review",
         )
 
+    # Build coverage note for truncated diffs
+    coverage_note = ""
+    if diff.truncated:
+        coverage_note = f"""
+## IMPORTANT: Partial Diff Coverage
+{diff.coverage_info}
+
+Note: Your review only covers the files shown above. The omitted files may contain
+additional issues. If you need to see specific omitted files, mention them in your
+review and the orchestrator may request them separately.
+"""
+
     # Build review prompt with structured output request
     prompt = f"""Review this code implementation against the agreed plan.
 
@@ -319,7 +400,7 @@ async def codex_review_diff(
 
 ## Agreed Plan
 {agreed_plan}
-
+{coverage_note}
 ## Code Changes ({diff.summary})
 ```diff
 {diff.diff_text}
